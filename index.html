@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>高速P2Pファイル転送 (PeerJS)</title>
+  <script src="https://unpkg.com/peerjs@1.5.2/dist/peerjs.min.js"></script>
+  <style>
+    body { font-family: sans-serif; max-width: 600px; margin: 0 auto; padding: 20px; background-color: #f4f4f9; }
+    .card { background: white; padding: 20px; border-radius: 8px; box-shadow: 0 4px 6px rgba(0,0,0,0.1); margin-bottom: 20px; }
+    h2 { margin-top: 0; font-size: 18px; }
+    input[type="text"], input[type="file"] { width: 100%; padding: 10px; margin-bottom: 10px; box-sizing: border-box; }
+    button { background: #007bff; color: white; border: none; padding: 10px 15px; border-radius: 4px; cursor: pointer; width: 100%; font-weight: bold; }
+    button:hover { background: #0056b3; }
+    button:disabled { background: #ccc; cursor: not-allowed; }
+    .log-area { height: 200px; overflow-y: auto; background: #333; color: #0f0; padding: 10px; font-family: monospace; border-radius: 4px; font-size: 14px; }
+    .file-link { color: #00d2ff; text-decoration: underline; cursor: pointer; }
+  </style>
+</head>
+<body>
+
+  <h1>P2P File Transfer</h1>
+
+  <div class="card">
+    <h2>1. 接続設定</h2>
+    <p>あなたのID: <strong id="my-id">取得中...</strong></p>
+    <input type="text" id="target-id" placeholder="相手のIDを入力してください">
+    <button id="connect-btn">接続する</button>
+  </div>
+
+  <div class="card">
+    <h2>2. ファイル送信</h2>
+    <input type="file" id="file-input" disabled>
+    <button id="send-btn" disabled>ファイルを送信</button>
+  </div>
+
+  <div class="card">
+    <h2>通信ログ / 受信ファイル</h2>
+    <div id="log-area" class="log-area"></div>
+  </div>
+
+  <script>
+    // UI要素の取得
+    const myIdEl = document.getElementById('my-id');
+    const targetIdEl = document.getElementById('target-id');
+    const connectBtn = document.getElementById('connect-btn');
+    const fileInput = document.getElementById('file-input');
+    const sendBtn = document.getElementById('send-btn');
+    const logArea = document.getElementById('log-area');
+
+    let peer;
+    let activeConnection = null;
+
+    // ログ出力関数
+    function log(message) {
+      const time = new Date().toLocaleTimeString();
+      logArea.innerHTML += `<div>[${time}] ${message}</div>`;
+      logArea.scrollTop = logArea.scrollHeight;
+    }
+
+    // PeerJSの初期化（ランダムなIDを生成）
+    function initPeer() {
+      peer = new Peer();
+
+      peer.on('open', (id) => {
+        myIdEl.textContent = id;
+        log('PeerJSサーバーに接続しました。');
+      });
+
+      // 相手からの接続要求を受け取る
+      peer.on('connection', (conn) => {
+        setupConnection(conn);
+        log(`相手 (${conn.peer}) から接続されました！`);
+      });
+
+      peer.on('error', (err) => {
+        log(`エラー: ${err.type}`);
+        console.error(err);
+      });
+    }
+
+    // 接続のセットアップ（送受信共通）
+    function setupConnection(conn) {
+      activeConnection = conn;
+      
+      // 接続が確立された時の処理
+      conn.on('open', () => {
+        log('P2P接続が確立しました。ファイル送受信が可能です。');
+        fileInput.disabled = false;
+        sendBtn.disabled = false;
+        connectBtn.disabled = true;
+        targetIdEl.disabled = true;
+      });
+
+      // データ（ファイル）を受信した時の処理
+      conn.on('data', (data) => {
+        if (data.type === 'file') {
+          log(`ファイルを受信しました: ${data.name} (${(data.file.size / 1024 / 1024).toFixed(2)} MB)`);
+          
+          // Blobからダウンロードリンクを生成
+          const blob = new Blob([data.file], { type: data.filetype });
+          const url = URL.createObjectURL(blob);
+          
+          const downloadLink = `<a href="${url}" download="${data.name}" class="file-link">ここをクリックしてダウンロード: ${data.name}</a>`;
+          log(downloadLink);
+        } else if (data.type === 'text') {
+          log(`相手からのメッセージ: ${data.message}`);
+        }
+      });
+
+      conn.on('close', () => {
+        log('接続が切断されました。');
+        fileInput.disabled = true;
+        sendBtn.disabled = true;
+        connectBtn.disabled = false;
+        targetIdEl.disabled = false;
+      });
+    }
+
+    // 相手に接続するボタンの処理
+    connectBtn.addEventListener('click', () => {
+      const targetId = targetIdEl.value.trim();
+      if (!targetId) {
+        alert('相手のIDを入力してください');
+        return;
+      }
+      log(`相手 (${targetId}) に接続中...`);
+      const conn = peer.connect(targetId, { reliable: true });
+      setupConnection(conn);
+    });
+
+    // ファイル送信ボタンの処理
+    sendBtn.addEventListener('click', () => {
+      if (!activeConnection || !activeConnection.open) {
+        alert('接続が確立されていません。');
+        return;
+      }
+
+      const file = fileInput.files[0];
+      if (!file) {
+        alert('送信するファイルを選択してください。');
+        return;
+      }
+
+      log(`${file.name} を送信中...`);
+      sendBtn.disabled = true;
+
+      // PeerJSを通じてファイルを直接送信（Blobとして転送）
+      activeConnection.send({
+        type: 'file',
+        name: file.name,
+        filetype: file.type,
+        file: file
+      });
+
+      log('ファイルの送信処理が完了しました。');
+      sendBtn.disabled = false;
+    });
+
+    // 初期化実行
+    initPeer();
+  </script>
+</body>
+</html>
