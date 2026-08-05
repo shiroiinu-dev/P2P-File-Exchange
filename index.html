@@ -5,16 +5,24 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>高速P2Pファイル転送 (PeerJS)</title>
   <script src="https://unpkg.com/peerjs@1.5.2/dist/peerjs.min.js"></script>
+  <!-- QRコード生成ライブラリ -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+  <!-- QRコードスキャナーライブラリ -->
+  <script src="https://unpkg.com/html5-qrcode"></script>
   <style>
     body { font-family: sans-serif; max-width: 600px; margin: 0 auto; padding: 20px; background-color: #f4f4f9; }
     .card { background: white; padding: 20px; border-radius: 8px; box-shadow: 0 4px 6px rgba(0,0,0,0.1); margin-bottom: 20px; }
     h2 { margin-top: 0; font-size: 18px; }
     input[type="text"], input[type="file"] { width: 100%; padding: 10px; margin-bottom: 10px; box-sizing: border-box; }
-    button { background: #007bff; color: white; border: none; padding: 10px 15px; border-radius: 4px; cursor: pointer; width: 100%; font-weight: bold; }
+    button { background: #007bff; color: white; border: none; padding: 10px 15px; border-radius: 4px; cursor: pointer; width: 100%; font-weight: bold; margin-bottom: 10px; }
     button:hover { background: #0056b3; }
     button:disabled { background: #ccc; cursor: not-allowed; }
-    .log-area { height: 200px; overflow-y: auto; background: #333; color: #0f0; padding: 10px; font-family: monospace; border-radius: 4px; font-size: 14px; }
+    .secondary-btn { background: #6c757d; }
+    .secondary-btn:hover { background: #5a6268; }
+    .log-area { height: 180px; overflow-y: auto; background: #333; color: #0f0; padding: 10px; font-family: monospace; border-radius: 4px; font-size: 14px; }
     .file-link { color: #00d2ff; text-decoration: underline; cursor: pointer; }
+    #qrcode { display: flex; justify-content: center; margin-top: 10px; }
+    #reader { width: 100%; margin-top: 10px; display: none; }
   </style>
 </head>
 <body>
@@ -24,8 +32,16 @@
   <div class="card">
     <h2>1. 接続設定</h2>
     <p>あなたのID: <strong id="my-id">取得中...</strong></p>
+    
+    <!-- QRコード表示エリア -->
+    <div id="qrcode"></div>
+
+    <hr style="margin: 20px 0; border: 0; border-top: 1px solid #eee;">
+
     <input type="text" id="target-id" placeholder="相手のIDを入力してください">
     <button id="connect-btn">接続する</button>
+    <button id="scan-btn" class="secondary-btn">QRコードをカメラで読み取る</button>
+    <div id="reader"></div>
   </div>
 
   <div class="card">
@@ -40,34 +56,53 @@
   </div>
 
   <script>
-    // UI要素の取得
     const myIdEl = document.getElementById('my-id');
     const targetIdEl = document.getElementById('target-id');
     const connectBtn = document.getElementById('connect-btn');
+    const scanBtn = document.getElementById('scan-btn');
     const fileInput = document.getElementById('file-input');
     const sendBtn = document.getElementById('send-btn');
     const logArea = document.getElementById('log-area');
+    const readerEl = document.getElementById('reader');
 
     let peer;
     let activeConnection = null;
+    let html5QrcodeScanner = null;
 
-    // ログ出力関数
     function log(message) {
       const time = new Date().toLocaleTimeString();
       logArea.innerHTML += `<div>[${time}] ${message}</div>`;
       logArea.scrollTop = logArea.scrollHeight;
     }
 
-    // PeerJSの初期化（ランダムなIDを生成）
+    // ランダムな短縮IDを生成する関数 (6桁の英小数字)
+    function generateShortId(length = 6) {
+      const chars = 'abcdefghijklmnopqrstuvwxyz0123456789';
+      let result = '';
+      for (let i = 0; i < length; i++) {
+        result += chars.charAt(Math.floor(Math.random() * chars.length));
+      }
+      return result;
+    }
+
     function initPeer() {
-      peer = new Peer();
+      // 6桁の短縮IDを指定してPeerオブジェクトを生成
+      const customId = generateShortId();
+      peer = new Peer(customId);
 
       peer.on('open', (id) => {
         myIdEl.textContent = id;
-        log('PeerJSサーバーに接続しました。');
+        log(`PeerJSサーバーに接続しました。 (ID: ${id})`);
+        
+        // QRコード生成
+        document.getElementById('qrcode').innerHTML = '';
+        new QRCode(document.getElementById('qrcode'), {
+          text: id,
+          width: 128,
+          height: 128
+        });
       });
 
-      // 相手からの接続要求を受け取る
       peer.on('connection', (conn) => {
         setupConnection(conn);
         log(`相手 (${conn.peer}) から接続されました！`);
@@ -75,36 +110,36 @@
 
       peer.on('error', (err) => {
         log(`エラー: ${err.type}`);
-        console.error(err);
+        // IDが衝突した場合は再生成して接続し直す
+        if (err.type === 'unavailable-id') {
+          log('IDが重複したため、再割り当てします...');
+          initPeer();
+        }
       });
     }
 
-    // 接続のセットアップ（送受信共通）
     function setupConnection(conn) {
       activeConnection = conn;
       
-      // 接続が確立された時の処理
       conn.on('open', () => {
         log('P2P接続が確立しました。ファイル送受信が可能です。');
         fileInput.disabled = false;
         sendBtn.disabled = false;
         connectBtn.disabled = true;
+        scanBtn.disabled = true;
         targetIdEl.disabled = true;
+        stopScanner();
       });
 
-      // データ（ファイル）を受信した時の処理
       conn.on('data', (data) => {
         if (data.type === 'file') {
           log(`ファイルを受信しました: ${data.name} (${(data.file.size / 1024 / 1024).toFixed(2)} MB)`);
           
-          // Blobからダウンロードリンクを生成
           const blob = new Blob([data.file], { type: data.filetype });
           const url = URL.createObjectURL(blob);
           
           const downloadLink = `<a href="${url}" download="${data.name}" class="file-link">ここをクリックしてダウンロード: ${data.name}</a>`;
           log(downloadLink);
-        } else if (data.type === 'text') {
-          log(`相手からのメッセージ: ${data.message}`);
         }
       });
 
@@ -113,23 +148,56 @@
         fileInput.disabled = true;
         sendBtn.disabled = true;
         connectBtn.disabled = false;
+        scanBtn.disabled = false;
         targetIdEl.disabled = false;
       });
     }
 
-    // 相手に接続するボタンの処理
+    function connectToPeer(targetId) {
+      log(`相手 (${targetId}) に接続中...`);
+      const conn = peer.connect(targetId, { reliable: true });
+      setupConnection(conn);
+    }
+
     connectBtn.addEventListener('click', () => {
       const targetId = targetIdEl.value.trim();
       if (!targetId) {
         alert('相手のIDを入力してください');
         return;
       }
-      log(`相手 (${targetId}) に接続中...`);
-      const conn = peer.connect(targetId, { reliable: true });
-      setupConnection(conn);
+      connectToPeer(targetId);
     });
 
-    // ファイル送信ボタンの処理
+    // QRスキャナーの停止
+    function stopScanner() {
+      if (html5QrcodeScanner) {
+        html5QrcodeScanner.clear();
+        readerEl.style.display = 'none';
+        scanBtn.textContent = 'QRコードをカメラで読み取る';
+      }
+    }
+
+    // QRスキャナーの起動・トグル
+    scanBtn.addEventListener('click', () => {
+      if (readerEl.style.display === 'block') {
+        stopScanner();
+        return;
+      }
+
+      readerEl.style.display = 'block';
+      scanBtn.textContent = 'カメラを閉じる';
+      
+      html5QrcodeScanner = new Html5QrcodeScanner("reader", { fps: 10, qrbox: { width: 200, height: 200 } });
+      html5QrcodeScanner.render((decodedText) => {
+        targetIdEl.value = decodedText;
+        log(`QRコードからIDをロードしました: ${decodedText}`);
+        stopScanner();
+        connectToPeer(decodedText);
+      }, (error) => {
+        // スキャン試行中のエラーは無視
+      });
+    });
+
     sendBtn.addEventListener('click', () => {
       if (!activeConnection || !activeConnection.open) {
         alert('接続が確立されていません。');
@@ -145,7 +213,6 @@
       log(`${file.name} を送信中...`);
       sendBtn.disabled = true;
 
-      // PeerJSを通じてファイルを直接送信（Blobとして転送）
       activeConnection.send({
         type: 'file',
         name: file.name,
@@ -157,7 +224,6 @@
       sendBtn.disabled = false;
     });
 
-    // 初期化実行
     initPeer();
   </script>
 </body>
